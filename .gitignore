@@ -1,0 +1,8 @@
+.env
+deepseek_api_key
+*_api_key
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

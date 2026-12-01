@@ -1,0 +1,26 @@
+# AutoGen multi-agent writing service
+
+GET http://127.0.0.1:8000/
+Accept: application/json
+
+###
+
+GET http://127.0.0.1:8000/healthz
+Accept: application/json
+
+###
+
+POST http://127.0.0.1:8000/api/write
+Content-Type: application/json
+
+{
+  "topic": "企业如何负责任地采用生成式 AI",
+  "audience": "中小企业管理者",
+  "style": "专业、务实、有案例感",
+  "word_count": 1200,
+  "requirements": [
+    "先解释价值，再说明风险",
+    "给出可落地的行动清单",
+    "不得编造统计数据"
+  ]
+}
