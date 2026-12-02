@@ -2,18 +2,52 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
-from autogen_agentchat.agents import AssistantAgent
-from autogen_agentchat.messages import TextMessage
-from autogen_core.models import ChatCompletionClient
+from autogen_agentchat.agents import AssistantAgent, BaseChatAgent
+from autogen_agentchat.base import Response, TaskResult
+from autogen_agentchat.conditions import MaxMessageTermination
+from autogen_agentchat.messages import (
+    BaseAgentEvent,
+    BaseChatMessage,
+    MemoryQueryEvent,
+    StructuredMessage,
+    TextMessage,
+    ToolCallExecutionEvent,
+    ToolCallRequestEvent,
+)
+from autogen_agentchat.teams import DiGraphBuilder, GraphFlow
+from autogen_core import CancellationToken
+from autogen_core.models import (
+    ChatCompletionClient,
+    CreateResult,
+    LLMMessage,
+    ModelCapabilities,
+    ModelInfo,
+    RequestUsage,
+    UserMessage,
+)
+from autogen_core.memory import ListMemory, MemoryContent, MemoryMimeType
+from autogen_core.tools import Tool, ToolSchema
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
+
+from knowledge import build_knowledge_tools, build_reference_memory, KnowledgeBase
+from writing_models import (
+    AgentTurn,
+    ArticleOutline,
+    ReferenceSource,
+    ReviewDecision,
+    WritingBrief,
+    WritingResult,
+)
 
 load_dotenv()
 
@@ -26,6 +60,7 @@ AGENT_LABELS = {
     "writer_agent": "撰写编辑",
     "editor_agent": "文字编辑",
     "reviewer_agent": "质量审稿",
+    "finalizer_agent": "成稿输出",
 }
 
 DEFAULT_MODEL = "deepseek-flash"
@@ -34,47 +69,6 @@ DEFAULT_MAX_TOKENS = 8_192
 LENGTH_LOWER_RATIO = 0.85
 LENGTH_UPPER_RATIO = 1.15
 MAX_STAGE_ATTEMPTS = 3
-MAX_REVIEW_ROUNDS = 2
-
-
-class WritingBrief(BaseModel):
-    """写作任务输入。"""
-
-    topic: str = Field(min_length=2, max_length=2_000, description="文章主题")
-    audience: str = Field(default="普通读者", max_length=200, description="目标读者")
-    style: str = Field(
-        default="清晰、有逻辑、自然",
-        max_length=200,
-        description="写作风格",
-    )
-    word_count: int = Field(default=1_200, ge=300, le=8_000, description="目标字数")
-    requirements: list[str] = Field(
-        default_factory=list,
-        max_length=20,
-        description="附加要求，例如必须覆盖的观点",
-    )
-
-
-class AgentTurn(BaseModel):
-    """一次智能体发言。"""
-
-    agent: str
-    content: str
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-
-
-class WritingResult(BaseModel):
-    """多智能体写作结果。"""
-
-    final_text: str
-    approved: bool
-    stop_reason: str | None
-    transcript: list[AgentTurn]
-    model: str = DEFAULT_MODEL
-    duration_seconds: float = 0.0
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
 
 
 class ConfigurationError(RuntimeError):
@@ -82,9 +76,154 @@ class ConfigurationError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class StageOutput:
-    content: str
+class OutlineStageOutput:
+    outline: ArticleOutline
     turn: AgentTurn
+    agent_state: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class GraphStageOutput:
+    result: WritingResult
+    team_state: dict[str, Any]
+
+
+WorkflowEventCallback = Callable[[str, str, dict[str, object]], Awaitable[None]]
+
+
+class FinalizerAgent(BaseChatAgent):
+    """GraphFlow 的末端节点，将结构化审稿结果转换为最终文章。"""
+
+    def __init__(self) -> None:
+        super().__init__(
+            name="finalizer_agent",
+            description="接收已通过的审稿结果并输出最终 Markdown 文章。",
+        )
+
+    @property
+    def produced_message_types(self) -> list[type[BaseChatMessage]]:
+        return [TextMessage]
+
+    async def on_messages(
+        self,
+        messages: Sequence[BaseChatMessage],
+        cancellation_token: CancellationToken,
+    ) -> Response:
+        for message in reversed(messages):
+            if (
+                isinstance(message, StructuredMessage)
+                and isinstance(message.content, ReviewDecision)
+            ):
+                return Response(
+                    chat_message=TextMessage(
+                        content=message.content.final_article.strip(),
+                        source=self.name,
+                    )
+                )
+        raise ValueError("FinalizerAgent 未收到结构化 ReviewDecision")
+
+    async def on_reset(self, cancellation_token: CancellationToken) -> None:
+        return None
+
+
+class RetryingChatCompletionClient(ChatCompletionClient):
+    """对空模型响应进行有限重试，避免 GraphFlow 节点无输出后停滞。"""
+
+    def __init__(self, delegate: ChatCompletionClient, max_attempts: int = 3) -> None:
+        self._delegate = delegate
+        self._max_attempts = max_attempts
+
+    async def create(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        tools: Sequence[Tool | ToolSchema] = [],
+        tool_choice: Tool | str = "auto",
+        json_output: bool | type[BaseModel] | None = None,
+        extra_create_args: dict[str, object] | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> CreateResult:
+        current_messages = list(messages)
+        last_result: CreateResult | None = None
+        for attempt in range(self._max_attempts):
+            last_result = await self._delegate.create(
+                current_messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                json_output=json_output,
+                extra_create_args=extra_create_args or {},
+                cancellation_token=cancellation_token,
+            )
+            if not isinstance(last_result.content, str) or last_result.content.strip():
+                return last_result
+            if attempt + 1 < self._max_attempts:
+                retry_messages = list(current_messages)
+                if retry_messages and isinstance(retry_messages[-1], UserMessage):
+                    last = retry_messages[-1]
+                    if isinstance(last.content, str):
+                        retry_messages[-1] = UserMessage(
+                            content=(
+                                f"{last.content}\n\n上一次响应为空。"
+                                "请直接输出要求的最终内容，不要只输出推理过程。"
+                            ),
+                            source=last.source,
+                        )
+                current_messages = retry_messages
+        if last_result is None:
+            raise RuntimeError("模型没有返回任何结果")
+        return last_result
+
+    def create_stream(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        tools: Sequence[Tool | ToolSchema] = [],
+        tool_choice: Tool | str = "auto",
+        json_output: bool | type[BaseModel] | None = None,
+        extra_create_args: dict[str, object] | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ):
+        return self._delegate.create_stream(
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            json_output=json_output,
+            extra_create_args=extra_create_args or {},
+            cancellation_token=cancellation_token,
+        )
+
+    async def close(self) -> None:
+        await self._delegate.close()
+
+    def actual_usage(self) -> RequestUsage:
+        return self._delegate.actual_usage()
+
+    def total_usage(self) -> RequestUsage:
+        return self._delegate.total_usage()
+
+    def count_tokens(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        tools: Sequence[Tool | ToolSchema] = [],
+    ) -> int:
+        return self._delegate.count_tokens(messages, tools=tools)
+
+    def remaining_tokens(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        tools: Sequence[Tool | ToolSchema] = [],
+    ) -> int:
+        return self._delegate.remaining_tokens(messages, tools=tools)
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return self._delegate.capabilities
+
+    @property
+    def model_info(self) -> ModelInfo:
+        return self._delegate.model_info
 
 
 def get_model_name() -> str:
@@ -150,10 +289,10 @@ def create_model_client() -> OpenAIChatCompletionClient:
     # 显式声明能力，兼容 OpenAI、DeepSeek、Ollama 等 OpenAI 格式服务。
     model_info = {
         "vision": False,
-        "function_calling": False,
-        "json_output": False,
+        "function_calling": True,
+        "json_output": True,
         "family": "unknown",
-        "structured_output": False,
+        "structured_output": True,
         "multiple_system_messages": True,
     }
 
@@ -228,27 +367,42 @@ def _build_task(brief: WritingBrief) -> str:
 """
 
 
-def _make_outline_agent(model_client: ChatCompletionClient) -> AssistantAgent:
+def _make_outline_agent(
+    model_client: ChatCompletionClient,
+    *,
+    memory: list[ListMemory] | None = None,
+) -> AssistantAgent:
     return AssistantAgent(
         name="outline_agent",
         model_client=model_client,
+        memory=memory,
+        output_content_type=ArticleOutline,
         description="负责分析写作需求并制定文章大纲。",
         system_message="""你是资深内容策划。
 根据写作任务输出一份可执行的写作大纲，必须包含：
 - 核心论点与目标读者
 - 标题建议（2 个）
-- 文章结构和各部分要点
-- 各部分的字数预算，总和必须落在任务给定的硬性长度范围内
+- 文章结构、各部分要点和字数预算
+- 各章节 target_chars 的总和必须落在任务给定的硬性长度范围内
 - 可能的逻辑风险或待核验事项
 
 此阶段只输出大纲，不写正文。不要编造事实、数据或引用。""",
     )
 
 
-def _make_writer_agent(model_client: ChatCompletionClient) -> AssistantAgent:
+def _make_writer_agent(
+    model_client: ChatCompletionClient,
+    *,
+    tools: list[object] | None = None,
+    memory: list[ListMemory] | None = None,
+) -> AssistantAgent:
     return AssistantAgent(
         name="writer_agent",
         model_client=model_client,
+        tools=tools,
+        memory=memory,
+        reflect_on_tool_use=True,
+        max_tool_iterations=2,
         description="负责依据大纲完成文章初稿。",
         system_message="""你是中文文章撰写者。
 根据用户任务和最新的策划大纲，写出一篇完整、连贯、符合目标字数的 Markdown 文章。
@@ -257,6 +411,7 @@ def _make_writer_agent(model_client: ChatCompletionClient) -> AssistantAgent:
 - 严格覆盖大纲要点，并回应全部附加要求
 - 必须主动控制长度，不能因为解释充分而突破任务给定的硬性范围
 - 每个主要章节使用完整段落说明“为什么、怎么做、边界是什么”，不能只罗列短句或写成提纲
+- 涉及用户参考资料中的事实时，可使用 search_knowledge 和 read_knowledge_source 工具
 - 使用具体、准确的表达；不得编造数据、案例、研究和引用
 - 对无法确认的信息优先删除或改写为稳妥表述，不要把占位符留进终稿
 
@@ -264,10 +419,19 @@ def _make_writer_agent(model_client: ChatCompletionClient) -> AssistantAgent:
     )
 
 
-def _make_editor_agent(model_client: ChatCompletionClient) -> AssistantAgent:
+def _make_editor_agent(
+    model_client: ChatCompletionClient,
+    *,
+    tools: list[object] | None = None,
+    memory: list[ListMemory] | None = None,
+) -> AssistantAgent:
     return AssistantAgent(
         name="editor_agent",
         model_client=model_client,
+        tools=tools,
+        memory=memory,
+        reflect_on_tool_use=True,
+        max_tool_iterations=2,
         description="负责结构、逻辑、事实风险和语言质量编辑。",
         system_message="""你是严谨的文字编辑。
 基于输入稿件完成编辑并直接输出完整的 Markdown 终稿。
@@ -282,17 +446,28 @@ def _make_editor_agent(model_client: ChatCompletionClient) -> AssistantAgent:
 如果输入稿过短，只补充必要解释，并保留全部硬性要求。
 - 压缩后仍须是可发布文章，不能变成只有标题和短句的提纲；每个主要章节保留完整解释和可执行细节
 - 删除“[待核验]”等占位符，或改写成不依赖未核实事实的稳妥表述
+- 对数字、人物、研究和引文使用 find_claim_evidence 核查；没有证据时改写或删除
 不要只列出修改建议，也不要写编辑说明。不得擅自添加未经核实的“事实”来补足内容。""",
     )
 
 
-def _make_reviewer_agent(model_client: ChatCompletionClient) -> AssistantAgent:
+def _make_reviewer_agent(
+    model_client: ChatCompletionClient,
+    *,
+    tools: list[object] | None = None,
+    memory: list[ListMemory] | None = None,
+) -> AssistantAgent:
     return AssistantAgent(
         name=REVIEWER_NAME,
         model_client=model_client,
+        tools=tools,
+        memory=memory,
+        output_content_type=ReviewDecision,
         description="负责质量验收并输出最终成稿。",
         system_message=f"""你是最终质量审稿人。
 先按 Python len() 估算文本长度，再逐项检查用户要求、结构、逻辑、表达和事实安全。
+对数字、人物、研究、引文和明确事实判断使用 find_claim_evidence 工具核查；
+没有参考资料证据时，不得声称已经完成外部事实核验。
 
 如果文本长度不在任务给定范围内：
 - 以“需要返工”开头
@@ -311,9 +486,8 @@ def _make_reviewer_agent(model_client: ChatCompletionClient) -> AssistantAgent:
 
 如果长度和质量均达标：
 - 在不扩大篇幅的前提下做最后润色
-- 直接输出完整 Markdown 文章
-- 文章末尾另起一行，只写 {DONE_MARKER}
-- 不要在标记前后添加解释
+- 在 final_article 中返回完整 Markdown 文章
+- approved 设为 true，issues 和 revision_instructions 留空
 """,
     )
 
@@ -357,27 +531,6 @@ def _editor_prompt(
 直接输出完整 Markdown 终稿，不要输出编辑说明。必须把最终文本控制在硬性长度范围内。"""
 
 
-def _editor_fallback_prompt(
-    brief: WritingBrief,
-    draft: str,
-    *,
-    feedback: str = "",
-) -> str:
-    lower, upper = _length_bounds(brief)
-    requirements = "\n".join(f"- {item}" for item in brief.requirements)
-    feedback_section = f"\n优先修改：{feedback}\n" if feedback else ""
-    return f"""编辑下面的文章。只输出最终 Markdown 正文，不要分析、解释或复述要求。
-
-必须满足：
-- 全文 {lower}-{upper} 字符，尽量接近 {brief.word_count} 字符
-- 每个主要章节使用完整段落，不能变成短句提纲
-- 删除“[待核验]”占位符
-{requirements}
-{feedback_section}
-文章：
-{draft}"""
-
-
 def _reviewer_prompt(brief: WritingBrief, article: str) -> str:
     lower, upper = _length_bounds(brief)
     return f"""{_build_task(brief)}
@@ -402,49 +555,368 @@ def _turn_from_message(message: TextMessage) -> AgentTurn:
     )
 
 
-async def _run_agent_stage(
-    factory: Callable[[], AssistantAgent],
-    prompt: str,
-    *,
-    retry_prompt: str | None = None,
-) -> StageOutput:
-    errors: list[str] = []
-    agent_name = factory().name
-    for attempt in range(MAX_STAGE_ATTEMPTS):
-        agent = factory()
-        current_prompt = prompt if attempt == 0 else (retry_prompt or prompt)
-        try:
-            result = await agent.run(task=current_prompt)
-        except Exception as exc:
-            errors.append(f"{type(exc).__name__}: {exc}")
-            continue
-
-        messages = [
-            message
-            for message in result.messages
-            if isinstance(message, TextMessage) and message.source == agent_name
-        ]
-        if not messages:
-            errors.append("没有返回文本消息")
-            continue
-
-        content = messages[-1].content.strip()
-        if not content:
-            errors.append("返回了空文本")
-            continue
-
-        return StageOutput(content=content, turn=_turn_from_message(messages[-1]))
-
-    raise RuntimeError(
-        f"{AGENT_LABELS.get(agent_name, agent_name)}连续 {MAX_STAGE_ATTEMPTS} 次"
-        f"未产生有效输出：{'；'.join(errors)}"
-    )
-
-
 def _best_article(articles: list[str], target: int) -> str:
     if not articles:
         raise RuntimeError("写作团队没有产生可用稿件。")
     return min(articles, key=lambda article: abs(_article_length(article) - target))
+
+
+def _structured_turn(message: StructuredMessage[BaseModel]) -> AgentTurn:
+    usage = message.models_usage
+    return AgentTurn(
+        agent=AGENT_LABELS.get(message.source, message.source),
+        content=message.content.model_dump_json(indent=2),
+        prompt_tokens=usage.prompt_tokens if usage is not None else 0,
+        completion_tokens=usage.completion_tokens if usage is not None else 0,
+    )
+
+
+def _graph_message_turn(message: BaseChatMessage) -> AgentTurn | None:
+    if isinstance(message, StructuredMessage):
+        return _structured_turn(message)
+    if isinstance(message, TextMessage):
+        content = message.content.replace(DONE_MARKER, "").strip()
+        if not content:
+            return None
+        return _turn_from_message(message)
+    return None
+
+
+def _stage_for_source(source: str) -> str:
+    return {
+        "outline_agent": "outline",
+        "writer_agent": "writing",
+        "editor_agent": "editing",
+        "reviewer_agent": "review",
+        "finalizer_agent": "finalizing",
+        "user": "input",
+    }.get(source, "workflow")
+
+
+def _event_value_dump(value: object) -> object:
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if is_dataclass(value):
+        return asdict(value)
+    if isinstance(value, dict):
+        return value
+    return str(value)
+
+
+async def _emit_stream_event(
+    callback: WorkflowEventCallback | None,
+    event_type: str,
+    message: str,
+    data: dict[str, object],
+) -> None:
+    if callback is not None:
+        await callback(event_type, message, data)
+
+
+async def _emit_agent_stream_item(
+    item: BaseAgentEvent | BaseChatMessage,
+    callback: WorkflowEventCallback | None,
+) -> None:
+    if isinstance(item, MemoryQueryEvent):
+        await _emit_stream_event(
+            callback,
+            "tool_event",
+            "智能体已查询参考资料记忆",
+            {
+                "agent": AGENT_LABELS.get(item.source, item.source),
+                "stage": _stage_for_source(item.source),
+                "phase": "memory",
+                "results": [
+                    {
+                        "metadata": content.metadata or {},
+                        "mime_type": str(content.mime_type),
+                    }
+                    for content in item.content
+                ],
+            },
+        )
+        return
+    if isinstance(item, ToolCallRequestEvent):
+        await _emit_stream_event(
+            callback,
+            "tool_event",
+            "智能体正在调用工具",
+            {
+                "agent": AGENT_LABELS.get(item.source, item.source),
+                "stage": _stage_for_source(item.source),
+                "phase": "request",
+                "calls": [_event_value_dump(call) for call in item.content],
+            },
+        )
+        return
+    if isinstance(item, ToolCallExecutionEvent):
+        await _emit_stream_event(
+            callback,
+            "tool_event",
+            "工具返回结果",
+            {
+                "agent": AGENT_LABELS.get(item.source, item.source),
+                "stage": _stage_for_source(item.source),
+                "phase": "result",
+                "results": [_event_value_dump(result) for result in item.content],
+            },
+        )
+        return
+    if isinstance(item, (TextMessage, StructuredMessage)):
+        turn = _graph_message_turn(item)
+        if turn is None:
+            return
+        await _emit_stream_event(
+            callback,
+            "agent_message",
+            f"{turn.agent}完成一次输出",
+            {
+                "agent": turn.agent,
+                "stage": _stage_for_source(item.source),
+                "content": turn.content,
+                "prompt_tokens": turn.prompt_tokens,
+                "completion_tokens": turn.completion_tokens,
+            },
+        )
+
+
+def build_writing_graph(
+    model_client: ChatCompletionClient,
+    brief: WritingBrief,
+    *,
+    tools: list[object] | None = None,
+    memory: list[ListMemory] | None = None,
+) -> GraphFlow:
+    """创建“撰写 → 编辑 → 审稿 → 条件返工”的 AutoGen GraphFlow。"""
+
+    writer = _make_writer_agent(model_client, tools=tools, memory=memory)
+    editor = _make_editor_agent(model_client, tools=tools, memory=memory)
+    # 结构化输出会走 OpenAI SDK 的自动解析路径，普通函数工具不是 strict schema。
+    # 工具检索由撰写和编辑节点完成，审稿节点通过共享记忆读取相同参考资料。
+    reviewer = _make_reviewer_agent(model_client, memory=memory)
+    finalizer = FinalizerAgent()
+    lower, upper = _length_bounds(brief)
+
+    def needs_revision(message: BaseChatMessage) -> bool:
+        if not isinstance(message, StructuredMessage):
+            return False
+        decision = message.content
+        if not isinstance(decision, ReviewDecision):
+            return False
+        article = decision.final_article.strip()
+        return (
+            not decision.approved
+            or not article
+            or not lower <= _article_length(article) <= upper
+            or _has_unresolved_placeholders(article, brief)
+        )
+
+    def is_approved(message: BaseChatMessage) -> bool:
+        return (
+            isinstance(message, StructuredMessage)
+            and isinstance(message.content, ReviewDecision)
+            and not needs_revision(message)
+        )
+
+    builder = DiGraphBuilder()
+    builder.add_node(writer)
+    builder.add_node(editor)
+    builder.add_node(reviewer)
+    builder.add_node(finalizer)
+    builder.add_edge(writer, editor)
+    builder.add_edge(editor, reviewer)
+    builder.add_edge(reviewer, finalizer, condition=is_approved)
+    builder.add_edge(
+        reviewer,
+        editor,
+        condition=needs_revision,
+        activation_group="revision_loop",
+        activation_condition="any",
+    )
+    builder.set_entry_point(writer)
+    graph = builder.build()
+
+    return GraphFlow(
+        [writer, editor, reviewer, finalizer],
+        graph,
+        max_turns=9,
+        termination_condition=MaxMessageTermination(max_messages=10),
+        custom_message_types=[StructuredMessage[ReviewDecision]],
+    )
+
+
+async def run_outline_with_stream(
+    brief: WritingBrief,
+    model_client: ChatCompletionClient,
+    *,
+    memory: list[ListMemory] | None = None,
+    feedback: str = "",
+    on_event: WorkflowEventCallback | None = None,
+) -> OutlineStageOutput:
+    """流式运行结构化大纲节点，并保存 Agent 状态。"""
+
+    last_error: Exception | None = None
+    prompt = _outline_prompt(brief)
+    if feedback:
+        prompt += f"\n\n用户对上一版大纲的修改意见：\n{feedback}"
+
+    for _ in range(MAX_STAGE_ATTEMPTS):
+        agent = _make_outline_agent(model_client, memory=memory)
+        result: TaskResult | None = None
+        try:
+            async for item in agent.run_stream(task=prompt):
+                if isinstance(item, TaskResult):
+                    result = item
+                else:
+                    await _emit_agent_stream_item(item, on_event)
+        except Exception as exc:
+            last_error = exc
+            continue
+        if result is None:
+            last_error = RuntimeError("内容策划没有返回 TaskResult")
+            continue
+        messages = [
+            message
+            for message in result.messages
+            if isinstance(message, StructuredMessage)
+            and message.source == "outline_agent"
+            and isinstance(message.content, ArticleOutline)
+        ]
+        if not messages:
+            last_error = RuntimeError("内容策划没有返回结构化大纲")
+            continue
+        state = dict(await agent.save_state())
+        return OutlineStageOutput(
+            outline=messages[-1].content,
+            turn=_structured_turn(messages[-1]),
+            agent_state=state,
+        )
+    raise RuntimeError(f"内容策划连续失败：{last_error}")
+
+
+def _graph_task(brief: WritingBrief, outline: ArticleOutline) -> str:
+    return f"""{_writer_prompt(brief, outline.model_dump_json(indent=2))}
+
+GraphFlow 要求：
+1. 当前从撰写节点开始。
+2. 编辑节点输出完整 Markdown 终稿。
+3. 审稿节点输出结构化 ReviewDecision。
+4. approved=false 时通过条件边回到编辑节点；approved=true 时结束。"""
+
+
+def _collect_graph_turns(
+    messages: list[BaseChatMessage],
+    *,
+    initial_turns: list[AgentTurn],
+) -> list[AgentTurn]:
+    turns = [*initial_turns]
+    for message in messages:
+        turn = _graph_message_turn(message)
+        if turn is not None:
+            turns.append(turn)
+    return turns
+
+
+def _result_from_graph_messages(
+    *,
+    brief: WritingBrief,
+    outline: ArticleOutline,
+    graph_result: TaskResult,
+    initial_turns: list[AgentTurn],
+    started_at: float,
+) -> WritingResult:
+    lower, upper = _length_bounds(brief)
+    messages = [
+        message
+        for message in graph_result.messages
+        if isinstance(message, BaseChatMessage)
+    ]
+    turns = _collect_graph_turns(messages, initial_turns=initial_turns)
+    decisions = [
+        message.content
+        for message in messages
+        if isinstance(message, StructuredMessage)
+        and message.source == REVIEWER_NAME
+        and isinstance(message.content, ReviewDecision)
+    ]
+    review = decisions[-1] if decisions else None
+    articles = [
+        turn.content
+        for turn in turns
+        if turn.agent in {"撰写编辑", "文字编辑"}
+    ]
+    if review is not None and review.final_article.strip():
+        articles.append(review.final_article.strip())
+    final_text = _best_article(articles, brief.word_count)
+    approved = bool(
+        review
+        and review.approved
+        and review.final_article.strip()
+        and lower <= _article_length(review.final_article.strip()) <= upper
+        and not _has_unresolved_placeholders(review.final_article, brief)
+    )
+    return WritingResult(
+        final_text=review.final_article.strip() if approved and review else final_text,
+        approved=approved,
+        stop_reason=(
+            graph_result.stop_reason
+            or (
+                "Structured review approved"
+                if approved
+                else "Graph ended without an approved structured review"
+            )
+        ),
+        transcript=turns,
+        model=get_model_name(),
+        duration_seconds=perf_counter() - started_at,
+        prompt_tokens=sum(turn.prompt_tokens for turn in turns),
+        completion_tokens=sum(turn.completion_tokens for turn in turns),
+        outline=outline,
+        review=review,
+    )
+
+
+async def run_writing_graph_with_stream(
+    brief: WritingBrief,
+    outline: ArticleOutline,
+    model_client: ChatCompletionClient,
+    *,
+    tools: list[object] | None = None,
+    memory: list[ListMemory] | None = None,
+    initial_turns: list[AgentTurn] | None = None,
+    feedback: str = "",
+    previous_article: str = "",
+    started_at: float | None = None,
+    on_event: WorkflowEventCallback | None = None,
+) -> GraphStageOutput:
+    """流式运行 GraphFlow，并保存 Team 状态。"""
+
+    started_at = started_at if started_at is not None else perf_counter()
+    task = _graph_task(brief, outline)
+    if previous_article:
+        task += f"\n\n上一版文章：\n```markdown\n{previous_article}\n```"
+    if feedback:
+        task += f"\n\n人工审阅反馈：\n{feedback}"
+
+    graph = build_writing_graph(model_client, brief, tools=tools, memory=memory)
+    result: TaskResult | None = None
+    async for item in graph.run_stream(task=task):
+        if isinstance(item, TaskResult):
+            result = item
+        else:
+            await _emit_agent_stream_item(item, on_event)
+    if result is None:
+        raise RuntimeError("GraphFlow 没有返回 TaskResult")
+
+    state = dict(await graph.save_state())
+    writing_result = _result_from_graph_messages(
+        brief=brief,
+        outline=outline,
+        graph_result=result,
+        initial_turns=initial_turns or [],
+        started_at=started_at,
+    )
+    return GraphStageOutput(result=writing_result, team_state=state)
 
 
 async def run_writing_team(
@@ -452,124 +924,35 @@ async def run_writing_team(
     *,
     model_client: ChatCompletionClient | None = None,
 ) -> WritingResult:
-    """运行一次完整的多智能体写作流程。"""
+    """使用结构化大纲和 GraphFlow 运行一次完整写作任务。"""
 
     owns_client = model_client is None
-    client = model_client or create_model_client()
+    base_client = model_client or create_model_client()
+    client = RetryingChatCompletionClient(base_client)
+    knowledge_base = KnowledgeBase.from_brief(brief)
+    reference_memory = await build_reference_memory(knowledge_base)
+    knowledge_tools = build_knowledge_tools(knowledge_base)
     started_at = perf_counter()
-    lower, upper = _length_bounds(brief)
-    turns = [AgentTurn(agent="用户任务", content=_build_task(brief))]
-    articles: list[str] = []
     try:
-        outline = await _run_agent_stage(
-            lambda: _make_outline_agent(client),
-            _outline_prompt(brief),
+        outline_stage = await run_outline_with_stream(
+            brief,
+            client,
+            memory=[reference_memory],
         )
-        turns.append(outline.turn)
-
-        draft = await _run_agent_stage(
-            lambda: _make_writer_agent(client),
-            _writer_prompt(brief, outline.content),
+        initial_turns = [
+            AgentTurn(agent="用户任务", content=_build_task(brief)),
+            outline_stage.turn,
+        ]
+        graph_stage = await run_writing_graph_with_stream(
+            brief,
+            outline_stage.outline,
+            client,
+            tools=knowledge_tools.all,
+            memory=[reference_memory],
+            initial_turns=initial_turns,
+            started_at=started_at,
         )
-        turns.append(draft.turn)
-        articles.append(draft.content)
-
-        edited = await _run_agent_stage(
-            lambda: _make_editor_agent(client),
-            _editor_prompt(brief, draft.content),
-            retry_prompt=_editor_fallback_prompt(brief, draft.content),
-        )
-        turns.append(edited.turn)
-        articles.append(edited.content)
-
-        if not lower <= _article_length(edited.content) <= upper:
-            edited = await _run_agent_stage(
-                lambda: _make_editor_agent(client),
-                _editor_prompt(
-                    brief,
-                    edited.content,
-                    feedback=_length_feedback(edited.content, brief),
-                ),
-                retry_prompt=_editor_fallback_prompt(
-                    brief,
-                    edited.content,
-                    feedback=_length_feedback(edited.content, brief),
-                ),
-            )
-            turns.append(edited.turn)
-            articles.append(edited.content)
-
-        review_feedback = ""
-        for review_round in range(MAX_REVIEW_ROUNDS):
-            review = await _run_agent_stage(
-                lambda: _make_reviewer_agent(client),
-                _reviewer_prompt(brief, edited.content),
-            )
-            turns.append(review.turn)
-
-            candidate = review.content.replace(DONE_MARKER, "").strip()
-            if DONE_MARKER in review.content:
-                articles.append(candidate)
-                if (
-                    lower <= _article_length(candidate) <= upper
-                    and not _has_unresolved_placeholders(candidate, brief)
-                ):
-                    return WritingResult(
-                        final_text=candidate,
-                        approved=True,
-                        stop_reason=(
-                            f"Text '{DONE_MARKER}' mentioned; "
-                            f"length {_article_length(candidate)} in {lower}-{upper}"
-                        ),
-                        transcript=turns,
-                        model=get_model_name(),
-                        duration_seconds=perf_counter() - started_at,
-                        prompt_tokens=sum(turn.prompt_tokens for turn in turns),
-                        completion_tokens=sum(
-                            turn.completion_tokens for turn in turns
-                        ),
-                    )
-                if _has_unresolved_placeholders(candidate, brief):
-                    review_feedback = (
-                        "终稿仍含[待核验]占位符。删除相关表述或改写成"
-                        "不依赖未核实事实的稳妥表达后再交付。"
-                    )
-                else:
-                    review_feedback = _length_feedback(candidate, brief)
-            else:
-                review_feedback = review.content
-
-            if review_round + 1 < MAX_REVIEW_ROUNDS:
-                edited = await _run_agent_stage(
-                    lambda: _make_editor_agent(client),
-                    _editor_prompt(
-                        brief,
-                        edited.content,
-                        feedback=review_feedback,
-                    ),
-                    retry_prompt=_editor_fallback_prompt(
-                        brief,
-                        edited.content,
-                        feedback=review_feedback,
-                    ),
-                )
-                turns.append(edited.turn)
-                articles.append(edited.content)
-
-        final_text = _best_article(articles, brief.word_count)
-        return WritingResult(
-            final_text=final_text,
-            approved=False,
-            stop_reason=(
-                f"Reviewer rejected after {MAX_REVIEW_ROUNDS} rounds; "
-                f"best length {_article_length(final_text)} in {lower}-{upper}"
-            ),
-            transcript=turns,
-            model=get_model_name(),
-            duration_seconds=perf_counter() - started_at,
-            prompt_tokens=sum(turn.prompt_tokens for turn in turns),
-            completion_tokens=sum(turn.completion_tokens for turn in turns),
-        )
+        return graph_stage.result
     finally:
         if owns_client:
             await client.close()
