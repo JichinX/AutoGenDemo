@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="基于 AutoGen 的多智能体写作工作台">
+  <title>WriteFlow · 多智能体写作</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="page-glow page-glow-one" aria-hidden="true"></div>
+  <div class="page-glow page-glow-two" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="WriteFlow 首页">
+      <span class="brand-mark" aria-hidden="true">
+        <span></span><span></span><span></span>
+      </span>
+      <span class="brand-copy">
+        <strong>WriteFlow</strong>
+        <small>AutoGen 多智能体写作</small>
+      </span>
+    </a>
+
+    <div class="header-actions">
+      <span class="model-pill" id="model-pill">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="model-name">连接模型中</span>
+      </span>
+      <a class="text-link" href="/docs" target="_blank" rel="noreferrer">
+        API 文档 <span aria-hidden="true">↗</span>
+      </a>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="composer" aria-labelledby="page-title">
+      <div class="eyebrow">
+        <span>01</span>
+        创建写作任务
+      </div>
+
+      <h1 id="page-title">
+        让四个智能体，<br>
+        <em>把想法写成文章。</em>
+      </h1>
+      <p class="intro">
+        从策划、初稿、编辑到审稿，每个阶段由独立智能体完成。
+        你只需要说明主题、读者和边界。
+      </p>
+
+      <form id="writing-form">
+        <label class="field field-topic">
+          <span class="field-label">
+            文章主题
+            <small>越具体，结果越好</small>
+          </span>
+          <textarea
+            id="topic"
+            name="topic"
+            rows="4"
+            minlength="2"
+            maxlength="2000"
+            placeholder="例如：小团队如何用 AI 每周节省 5 小时重复工作"
+            required
+          ></textarea>
+          <span class="field-count"><span id="topic-count">0</span>/2000</span>
+        </label>
+
+        <div class="example-strip" aria-label="示例任务">
+          <span>试试</span>
+          <button type="button" class="example-chip" data-example="ai-team">
+            小团队 AI 提效
+          </button>
+          <button type="button" class="example-chip" data-example="ai-customer">
+            AI 客服上线
+          </button>
+          <button type="button" class="example-chip" data-example="future-work">
+            白领工作变化
+          </button>
+        </div>
+
+        <div class="field-grid">
+          <label class="field">
+            <span class="field-label">目标读者</span>
+            <input
+              id="audience"
+              name="audience"
+              type="text"
+              maxlength="200"
+              value="普通读者"
+              required
+            >
+          </label>
+
+          <label class="field">
+            <span class="field-label">写作风格</span>
+            <input
+              id="style"
+              name="style"
+              type="text"
+              maxlength="200"
+              value="清晰、有逻辑、自然"
+              required
+            >
+          </label>
+        </div>
+
+        <div class="length-row">
+          <label class="field field-number">
+            <span class="field-label">目标字数</span>
+            <span class="number-input">
+              <input
+                id="word-count"
+                name="word_count"
+                type="number"
+                min="300"
+                max="8000"
+                step="100"
+                value="1200"
+                required
+              >
+              <span>字</span>
+            </span>
+          </label>
+          <div class="quick-counts" aria-label="快捷字数">
+            <button type="button" data-count="600">600</button>
+            <button type="button" data-count="900">900</button>
+            <button type="button" data-count="1200" class="active">1200</button>
+            <button type="button" data-count="1800">1800</button>
+          </div>
+        </div>
+
+        <fieldset class="requirements">
+          <legend class="field-label">
+            附加要求
+            <small>可选，但建议写清必须覆盖的观点和禁止项</small>
+          </legend>
+          <div id="requirement-list">
+            <div class="requirement-row">
+              <span class="requirement-index">01</span>
+              <input
+                type="text"
+                maxlength="300"
+                placeholder="例如：给出三个可执行步骤"
+              >
+              <button class="icon-button remove-requirement" type="button" aria-label="删除要求">×</button>
+            </div>
+            <div class="requirement-row">
+              <span class="requirement-index">02</span>
+              <input
+                type="text"
+                maxlength="300"
+                placeholder="例如：不得编造统计数据和来源"
+              >
+              <button class="icon-button remove-requirement" type="button" aria-label="删除要求">×</button>
+            </div>
+          </div>
+          <button id="add-requirement" class="add-requirement" type="button">
+            <span aria-hidden="true">＋</span> 添加一项要求
+          </button>
+        </fieldset>
+
+        <details class="reference-box">
+          <summary>
+            <span>提供参考资料</span>
+            <small>用于智能体检索和事实核查，可选</small>
+          </summary>
+          <div class="reference-fields">
+            <label class="field">
+              <span class="field-label">资料标题</span>
+              <input
+                id="reference-title"
+                type="text"
+                maxlength="300"
+                placeholder="例如：公司 AI 使用规范"
+              >
+            </label>
+            <label class="field">
+              <span class="field-label">资料正文</span>
+              <textarea
+                id="reference-content"
+                rows="5"
+                maxlength="50000"
+                placeholder="粘贴需要智能体遵循或核查的原始材料。资料会发送给当前模型服务。"
+              ></textarea>
+            </label>
+          </div>
+        </details>
+
+        <button id="submit-button" class="primary-button" type="submit">
+          <span>启动写作团队</span>
+          <span class="button-arrow" aria-hidden="true">↗</span>
+        </button>
+      </form>
+
+      <div class="workflow-mini" aria-label="写作流程">
+        <span><i>01</i>策划</span>
+        <span><i>02</i>撰写</span>
+        <span><i>03</i>编辑</span>
+        <span><i>04</i>审稿</span>
+      </div>
+    </section>
+
+    <section class="studio" aria-labelledby="studio-title">
+      <div class="studio-header">
+        <div>
+          <span class="studio-kicker">02 / 文章工作台</span>
+          <h2 id="studio-title">等待一份新的想法</h2>
+        </div>
+        <span id="result-badge" class="result-badge" hidden>已完成</span>
+      </div>
+
+      <div id="empty-state" class="state empty-state">
+        <div class="empty-mark" aria-hidden="true">“</div>
+        <p>这里会出现经过策划、撰写和审稿的完整文章。</p>
+        <div class="empty-lines" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+      </div>
+
+      <div id="loading-state" class="state loading-state" hidden aria-live="polite">
+        <div class="agent-orbit" aria-hidden="true">
+          <span class="orbit-core">AI</span>
+          <span class="orbit-node orbit-one"></span>
+          <span class="orbit-node orbit-two"></span>
+          <span class="orbit-node orbit-three"></span>
+        </div>
+        <div class="loading-copy">
+          <span class="loading-eyebrow">团队正在协作</span>
+          <h3 id="loading-title">内容策划正在搭建文章骨架</h3>
+          <p id="loading-detail">先梳理读者、观点和章节字数预算。</p>
+        </div>
+        <div class="progress-track" aria-hidden="true">
+          <span id="progress-bar"></span>
+        </div>
+        <div class="stage-track" id="stage-track">
+          <span class="stage active">策划</span>
+          <span class="stage">撰写</span>
+          <span class="stage">编辑</span>
+          <span class="stage">审稿</span>
+        </div>
+        <div class="live-event" aria-live="polite">
+          <span class="live-event-dot" aria-hidden="true"></span>
+          <span id="live-event-message">正在建立实时事件连接…</span>
+        </div>
+        <div class="loading-footer">
+          <span>已用时 <strong id="elapsed-time">00:00</strong></span>
+          <button id="cancel-button" class="quiet-button" type="button">停止等待</button>
+        </div>
+      </div>
+
+      <div id="error-state" class="state error-state" hidden role="alert">
+        <span class="error-icon" aria-hidden="true">!</span>
+        <div>
+          <h3>这次没有写成</h3>
+          <p id="error-message">请检查网络或模型配置后重试。</p>
+        </div>
+        <button id="retry-button" class="quiet-button" type="button">返回并重试</button>
+      </div>
+
+      <div id="result-state" class="state result-state" hidden>
+        <section id="outline-checkpoint" class="checkpoint" hidden>
+          <span class="checkpoint-kicker">人工确认 01</span>
+          <h3>先确认文章方向</h3>
+          <p class="checkpoint-intro">大纲确认后，GraphFlow 才会进入撰写、编辑和审稿。</p>
+          <div class="outline-card">
+            <strong id="outline-thesis"></strong>
+            <p id="outline-takeaway"></p>
+            <div id="outline-titles" class="outline-titles"></div>
+            <div id="outline-sections" class="outline-sections"></div>
+          </div>
+          <label class="checkpoint-feedback">
+            <span>修改意见</span>
+            <textarea id="outline-feedback" rows="3" placeholder="拒绝时填写希望调整的方向、结构或边界"></textarea>
+          </label>
+          <div class="checkpoint-actions">
+            <button id="approve-outline" class="decision-button primary" type="button">确认大纲，开始写作</button>
+            <button id="reject-outline" class="decision-button secondary" type="button">修改大纲</button>
+          </div>
+        </section>
+
+        <section id="final-checkpoint" class="checkpoint compact" hidden>
+          <span class="checkpoint-kicker">人工确认 02</span>
+          <h3>发布前最后确认</h3>
+          <p class="checkpoint-intro">AI 审稿已完成。你可以直接通过，也可以要求团队按反馈再修订一轮。</p>
+          <label class="checkpoint-feedback">
+            <span>终稿修改意见</span>
+            <textarea id="final-feedback" rows="3" placeholder="拒绝时填写需要修改的具体内容"></textarea>
+          </label>
+          <div class="checkpoint-actions">
+            <button id="approve-final" class="decision-button primary" type="button">确认终稿</button>
+            <button id="reject-final" class="decision-button secondary" type="button">继续修改</button>
+          </div>
+        </section>
+
+        <div class="result-summary">
+          <span id="approval-badge" class="approval-badge"></span>
+          <span id="duration-meta"></span>
+          <span id="token-meta"></span>
+        </div>
+
+        <article id="article-content" class="article-paper"></article>
+
+        <div id="article-actions" class="article-actions">
+          <button id="copy-button" class="quiet-button" type="button">复制 Markdown</button>
+          <button id="download-button" class="quiet-button" type="button">下载 .md</button>
+        </div>
+
+        <details class="transcript">
+          <summary>
+            <span>查看智能体协作轨迹</span>
+            <span id="transcript-count"></span>
+          </summary>
+          <div id="transcript-list" class="transcript-list"></div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <span>WriteFlow / AutoGen AgentChat</span>
+    <span>策划 · 撰写 · 编辑 · 审稿</span>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
