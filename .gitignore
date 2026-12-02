@@ -5,4 +5,5 @@ deepseek_api_key
 __pycache__/
 *.py[cod]
 .pytest_cache/
+data/jobs/
 .DS_Store

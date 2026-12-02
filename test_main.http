@@ -1,7 +1,7 @@
 # AutoGen multi-agent writing service
 
 GET http://127.0.0.1:8000/
-Accept: application/json
+Accept: text/html
 
 ###
 
@@ -23,4 +23,57 @@ Content-Type: application/json
     "给出可落地的行动清单",
     "不得编造统计数据"
   ]
+}
+
+###
+
+POST http://127.0.0.1:8000/api/jobs
+Content-Type: application/json
+
+{
+  "topic": "小团队如何建立 AI 内容审核流程",
+  "audience": "创业团队负责人",
+  "style": "具体、克制、可执行",
+  "word_count": 800,
+  "requirements": [
+    "给出三个人工审核关口",
+    "不得编造统计数据"
+  ],
+  "references": [
+    {
+      "id": "policy",
+      "title": "团队 AI 使用规范",
+      "content": "涉及价格、合同和退款承诺时必须由负责人复核。"
+    }
+  ]
+}
+
+###
+
+GET http://127.0.0.1:8000/api/jobs/JOB_ID
+Accept: application/json
+
+###
+
+GET http://127.0.0.1:8000/api/jobs/JOB_ID/events
+Accept: text/event-stream
+
+###
+
+POST http://127.0.0.1:8000/api/jobs/JOB_ID/outline-decision
+Content-Type: application/json
+
+{
+  "approved": true,
+  "feedback": ""
+}
+
+###
+
+POST http://127.0.0.1:8000/api/jobs/JOB_ID/final-decision
+Content-Type: application/json
+
+{
+  "approved": true,
+  "feedback": "可以发布"
 }
