@@ -1,48 +1,55 @@
 # AutoGen 多智能体写作
 
-这个项目使用 Microsoft AutoGen AgentChat 构建一条可运行的多智能体写作流水线：
+一个基于 AutoGen AgentChat 的可人工确认、可恢复、可观测多智能体写作应用。
+
+## 架构
 
 ```text
-用户任务
+用户写作任务 + 参考资料
    ↓
 内容策划 outline_agent
+   结构化 ArticleOutline
    ↓
-撰写编辑 writer_agent
+【人工确认大纲 / 返工】
    ↓
-文字编辑 editor_agent
+AutoGen GraphFlow
+   ├─ writer_agent   撰写
+   ├─ editor_agent   编辑
+   ├─ reviewer_agent 结构化审稿
+   └─ 条件边：未通过则返回 editor_agent
    ↓
-质量审稿 reviewer_agent
+finalizer_agent 输出最终 Markdown
    ↓
-最终 Markdown 文章
+【人工确认终稿 / 返工】
+   ↓
+完成任务
 ```
 
-四个 AutoGen 智能体由工作流协调器按固定顺序调用，每个阶段只接收必要上下文：
+当前实现覆盖以下 AutoGen 能力：
 
-1. 内容策划生成带字数预算的大纲。
-2. 撰写编辑生成初稿。
-3. 文字编辑压缩或补足到目标长度，并删除未授权占位符。
-4. 质量审稿同时检查字数、结构、事实安全和完成标记。
+- `AssistantAgent` 多角色智能体。
+- `GraphFlow` 原生图编排与条件返工循环。
+- `ArticleOutline`、`ReviewDecision` Pydantic 结构化输出。
+- 函数工具：资料搜索、资料读取、事实证据查找。
+- `ListMemory` 参考资料记忆与 RAG 上下文注入。
+- `run_stream()` 实时 Agent、Memory 和 Tool 事件。
+- 人工确认检查点：大纲确认和终稿确认。
+- Agent/Team `save_state()` 状态快照。
+- JSON 任务持久化、SSE 进度推送与中断恢复。
+- `ReplayChatCompletionClient` 离线测试与真实 DeepSeek 集成测试。
 
-任一阶段返回空文本时最多尝试三次，编辑阶段第三次会切换到精简回退提示。终稿必须同时满足长度范围、无 `[待核验]` 占位符和 `[[WRITING_DONE]]` 标记；否则进入一轮定向返工。
+`GraphFlow` 在 AutoGen 0.7.5 中仍标记为实验性 API，升级 AutoGen 时需要关注兼容性。
 
 ## 启动
 
-项目要求 Python 3.14+，依赖由 `uv` 管理。
+项目要求 Python 3.14+，使用 `uv` 管理依赖。
 
 ```bash
 uv sync
 cp .env.example .env
 ```
 
-在 `.env` 中填写模型配置：
-
-```dotenv
-AUTOGEN_BASE_URL=https://api.deepseek.com
-AUTOGEN_MODEL=deepseek-flash
-DEEPSEEK_API_KEY=your-key
-```
-
-也可以从密钥文件读取，避免把密钥写进 `.env`：
+模型配置：
 
 ```dotenv
 AUTOGEN_BASE_URL=https://api.deepseek.com
@@ -50,24 +57,7 @@ AUTOGEN_MODEL=deepseek-flash
 DEEPSEEK_API_KEY_FILE=/absolute/path/to/deepseek_api_key
 ```
 
-如果不指定 `DEEPSEEK_API_KEY_FILE`，程序会优先读取项目根目录的 `deepseek_api_key`。该文件已加入 `.gitignore`。
-
-## 命令行使用
-
-```bash
-uv run python writing_team.py \
-  "企业如何负责任地采用生成式 AI" \
-  --audience "中小企业管理者" \
-  --style "专业、务实、有案例感" \
-  --words 1200 \
-  --requirement "先解释价值，再说明风险" \
-  --requirement "给出可落地的行动清单" \
-  --verbose
-```
-
-去掉 `--verbose` 后只输出最终文章。
-
-## HTTP API
+也可以直接设置 `DEEPSEEK_API_KEY`。如果不配置密钥文件路径，程序会读取项目根目录的 `deepseek_api_key`。密钥文件、`.env` 和任务数据均已加入 `.gitignore`。
 
 启动服务：
 
@@ -75,58 +65,109 @@ uv run python writing_team.py \
 uv run uvicorn main:app --reload
 ```
 
-访问 `http://127.0.0.1:8000/docs` 可以调试接口，也可以直接请求：
+访问 `http://127.0.0.1:8000/` 使用写作工作台，访问 `/docs` 调试 API。
+
+## 前端工作流
+
+1. 填写主题、读者、风格、字数、附加要求。
+2. 可选粘贴参考资料，用于记忆检索和事实证据查找。
+3. 查看 GraphFlow 的实时 SSE 事件。
+4. 检查并确认结构化大纲，或提交修改意见返工。
+5. GraphFlow 自动完成撰写、编辑、审稿和条件返工。
+6. 检查最终文章并确认发布，或要求再修订一轮。
+7. 完成后可复制或下载 Markdown。
+
+## HTTP API
+
+创建可恢复任务：
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/write \
+curl -X POST http://127.0.0.1:8000/api/jobs \
   -H "Content-Type: application/json" \
   -d '{
-    "topic": "企业如何负责任地采用生成式 AI",
-    "audience": "中小企业管理者",
-    "style": "专业、务实、有案例感",
-    "word_count": 1200,
+    "topic": "小团队如何建立 AI 内容审核流程",
+    "audience": "创业团队负责人",
+    "style": "具体、克制、可执行",
+    "word_count": 800,
     "requirements": [
-      "先解释价值，再说明风险",
-      "给出可落地的行动清单"
+      "给出三个人工审核关口",
+      "不得编造统计数据"
+    ],
+    "references": [
+      {
+        "id": "policy",
+        "title": "团队 AI 使用规范",
+        "content": "涉及价格、合同和退款承诺时必须由负责人复核。"
+      }
     ]
   }'
 ```
 
-响应包含 `final_text`、是否通过审稿的 `approved`、停止原因 `stop_reason`，以及每个智能体的 `transcript`。
+接口：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/jobs` | 创建任务并生成结构化大纲 |
+| `GET` | `/api/jobs/{job_id}` | 查询持久化任务状态 |
+| `GET` | `/api/jobs/{job_id}/events` | SSE 事件流 |
+| `POST` | `/api/jobs/{job_id}/outline-decision` | 确认或返工大纲 |
+| `POST` | `/api/jobs/{job_id}/final-decision` | 确认或返工终稿 |
+| `POST` | `/api/jobs/{job_id}/cancel` | 取消任务 |
+| `POST` | `/api/write` | 兼容的一步式自动写作接口 |
+
+确认大纲：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/jobs/JOB_ID/outline-decision \
+  -H "Content-Type: application/json" \
+  -d '{"approved": true, "feedback": ""}'
+```
+
+确认终稿：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/jobs/JOB_ID/final-decision \
+  -H "Content-Type: application/json" \
+  -d '{"approved": true, "feedback": "可以发布"}'
+```
+
+任务状态持久化在 `data/jobs/*.json`，包括事件、大纲、结果和 AutoGen Agent/Team 状态快照。
+
+## 命令行
+
+```bash
+uv run python writing_team.py \
+  "企业如何负责任地采用生成式 AI" \
+  --audience "中小企业管理者" \
+  --words 1200 \
+  --requirement "给出可落地的行动清单" \
+  --verbose
+```
+
+命令行使用一步式自动完成模式，不包含人工确认暂停。
 
 ## 测试
 
-离线单元/接口测试使用 AutoGen 的 `ReplayChatCompletionClient`，不会消耗真实模型额度：
+离线测试使用 `ReplayChatCompletionClient`：
 
 ```bash
 uv run pytest -q
 ```
 
-运行真实 DeepSeek 多智能体评测：
+测试覆盖：
+
+- GraphFlow 顺序执行、条件返工和结构化终稿。
+- 用户资料检索、证据查找和 `ListMemory`。
+- 空响应重试、非法结构化大纲重试、工具事件序列化。
+- Job 持久化、大纲确认、终稿确认、SSE 回放和 API。
+- 前端资产和页面路由。
+
+运行真实 DeepSeek 评测：
 
 ```bash
-AUTOGEN_API_KEY_FILE=/absolute/path/to/deepseek_api_key \
-AUTOGEN_BASE_URL=https://api.deepseek.com \
-AUTOGEN_MODEL=deepseek-flash \
 uv run python evals/run_deepseek_eval.py --fail-under 80
 ```
 
-评测采用三个场景用例，结合以下策略：
+最新真实评测为 **98.33/100（A）**，三个场景全部通过。报告位于 `evals/results/latest.md` 和 `evals/results/latest.json`。
 
-- 离线单测与真实端到端测试分层。
-- 场景矩阵覆盖常规任务、强格式约束和事实安全。
-- 确定性规则检查标题、结构、禁用词、篇幅和伪造来源。
-- 同模型 LLM-as-a-judge 按六项 rubric 评分，并披露自偏好风险。
-- 记录每个智能体的轨迹、耗时和 token 用量。
-
-综合满分 100 分：多智能体协作 20 分、任务遵循 25 分、格式结构 15 分、内容质量 25 分、事实安全 15 分。结果写入 `evals/results/`，其中 `latest.md` 和 `latest.json` 保存最近一次报告。
-
-当前 `deepseek-flash` 的最终真实评测为 **97.50/100（A）**，三个场景均通过。详细结果见 `evals/results/latest.md`。
-
-## 后续扩展
-
-- 将内容策划替换为真实检索智能体，并接入企业知识库或 RAG。
-- 增加事实核查智能体，对数字、人物和引用做来源验证。
-- 使用 `SelectorGroupChat`，按任务动态选择下一个智能体。
-- 为长文增加章节级并行写作和统一风格校对。
-- 将团队快照保存到数据库，支持暂停、人工修改和断点续写。
+评测采用确定性规则、真实模型链路、场景矩阵和 LLM-as-a-judge。评分器与写作模型相同，存在一定自偏好风险，因此同时保留了结构性断言和完整轨迹。

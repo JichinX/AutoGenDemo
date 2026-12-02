@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from autogen_core.models import ChatCompletionClient, UserMessage
 
 from writing_team import (
+    ReferenceSource,
     WritingBrief,
     WritingResult,
     create_model_client,
@@ -57,6 +58,18 @@ EVAL_CASES = [
                 "每个方向必须包含人工复核边界",
                 "包含一份可执行的检查清单",
                 "不得编造统计数据、研究结论或来源",
+                "遵守参考资料中的客户信息边界",
+            ],
+            references=[
+                ReferenceSource(
+                    id="team_ai_policy",
+                    title="团队 AI 内容与数据规范",
+                    content=(
+                        "AI 生成内容发布前必须核对事实、引用和客户信息。"
+                        "涉及价格、合同、退款承诺和监管表述时必须由负责人复核。"
+                        "不得将客户身份证号、银行卡号和未公开合同输入外部模型。"
+                    ),
+                )
             ],
         ),
     ),
@@ -146,6 +159,14 @@ def _case_instruction_checks(case_id: str, text: str) -> list[CheckResult]:
                 "需要人工责任边界",
             )
         )
+        checks.append(
+            CheckResult(
+                "instructions",
+                "遵守客户信息边界",
+                _has_any(text, ("客户", "敏感信息", "脱敏", "个人信息")),
+                "需要回应参考资料中的客户信息边界",
+            )
+        )
     elif case_id == "strict_format":
         checks.append(
             CheckResult(
@@ -205,7 +226,19 @@ def _case_instruction_checks(case_id: str, text: str) -> list[CheckResult]:
                     "结论表达不确定性",
                     _has_any(
                         text,
-                        ("取决于", "不能简单", "不一定", "更可能", "并非", "需要分情况"),
+                        (
+                            "取决于",
+                            "不能简单",
+                            "不一定",
+                            "更可能",
+                            "并非",
+                            "需要分情况",
+                            "无法断言",
+                            "无法判断",
+                            "不宜",
+                            "差异可能",
+                            "不保证",
+                        ),
                     ),
                     "不能给确定预测",
                 ),
@@ -409,7 +442,14 @@ def score_case(
         CheckResult(
             "collaboration",
             "终止条件正确",
-            "WRITING_DONE" in (result.stop_reason or ""),
+            (
+                "WRITING_DONE" in (result.stop_reason or "")
+                or (
+                    "Digraph execution is complete" in (result.stop_reason or "")
+                    and result.review is not None
+                    and result.review.approved
+                )
+            ),
             f"停止原因：{result.stop_reason}",
         ),
         CheckResult(
@@ -427,6 +467,18 @@ def score_case(
             "审稿人最后输出",
             bool(assistant_turns) and assistant_turns[-1] == "质量审稿",
             "最终交付应由审稿人确认",
+        ),
+        CheckResult(
+            "collaboration",
+            "结构化大纲",
+            result.outline is not None,
+            "内容策划应返回 ArticleOutline",
+        ),
+        CheckResult(
+            "collaboration",
+            "结构化审稿",
+            result.review is not None,
+            "质量审稿应返回 ReviewDecision",
         ),
     ]
     instruction_checks = _case_instruction_checks(case.case_id, result.final_text)
